@@ -346,7 +346,22 @@ def rank_components(items: list[dict], query: str, only_profiled: bool = False) 
     return scored
 
 
-def _ask_openrouter_synthesis(query: str, candidates: list[dict], model: str, api_key: str) -> str:
+def _resolve_llm_config(args: argparse.Namespace) -> tuple[str, str, str]:
+    if args.provider == "ollama":
+        ollama_host = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/")
+        if not ollama_host.startswith("http"):
+            ollama_host = "http://" + ollama_host
+        base_url = args.base_url.strip() or f"{ollama_host}/v1/chat/completions"
+        model = args.model.strip() or "nemotron-3-super"
+        api_key = args.api_key.strip() or "ollama"
+        return base_url, model, api_key
+    base_url = args.base_url.strip() or OPENROUTER_URL
+    model = args.model.strip() or DEFAULT_MODEL
+    api_key = args.api_key.strip() or os.environ.get("OPENROUTER_API_KEY", "").strip() or DEFAULT_OPENROUTER_API_KEY
+    return base_url, model, api_key
+
+
+def _ask_openrouter_synthesis(query: str, candidates: list[dict], model: str, api_key: str, base_url: str = OPENROUTER_URL) -> str:
     compact = []
     for idx, c in enumerate(candidates, start=1):
         compact.append({
@@ -383,15 +398,19 @@ def _ask_openrouter_synthesis(query: str, candidates: list[dict], model: str, ap
             {"role": "user", "content": prompt},
         ],
     }
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
     req = urllib.request.Request(
-        OPENROUTER_URL,
+        base_url,
         data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
+        headers=headers,
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=120) as resp:
+    with urllib.request.urlopen(req, timeout=240) as resp:
         body = json.loads(resp.read().decode("utf-8"))
-    return body["choices"][0]["message"]["content"].strip()
+    content = body["choices"][0]["message"]["content"].strip()
+    return re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL).strip()
 
 
 def cmd_search(args: argparse.Namespace) -> None:
@@ -430,16 +449,12 @@ def cmd_search(args: argparse.Namespace) -> None:
         print()
 
     if args.llm:
-        api_key = (
-            args.api_key.strip()
-            or os.environ.get("OPENROUTER_API_KEY", "").strip()
-            or DEFAULT_OPENROUTER_API_KEY
-        )
+        base_url, model, api_key = _resolve_llm_config(args)
         print("=" * 80)
-        print(f"[OpenRouter Synthesis via {args.model}]")
+        print(f"[LLM Synthesis via {args.provider} ({model})]")
         try:
             answer = _ask_openrouter_synthesis(
-                args.query, [c for _, _, c in top], args.model, api_key
+                args.query, [c for _, _, c in top], model, api_key, base_url=base_url
             )
             print(answer)
         except (urllib.error.URLError, urllib.error.HTTPError, KeyError, IndexError, TimeoutError) as exc:
@@ -557,7 +572,7 @@ def _decompose_goal_offline(goal: str) -> list[str]:
     return steps or [goal]
 
 
-def _decompose_goal_llm(goal: str, model: str, api_key: str) -> list[str]:
+def _decompose_goal_llm(goal: str, model: str, api_key: str, base_url: str = OPENROUTER_URL) -> list[str]:
     prompt = (
         f"Break this engineering goal into 3 to 6 concrete, searchable software steps.\n"
         f"GOAL: {goal}\n\n"
@@ -572,15 +587,18 @@ def _decompose_goal_llm(goal: str, model: str, api_key: str) -> list[str]:
             {"role": "user", "content": prompt},
         ],
     }
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
     req = urllib.request.Request(
-        OPENROUTER_URL,
+        base_url,
         data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
+        headers=headers,
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=60) as resp:
+    with urllib.request.urlopen(req, timeout=180) as resp:
         body = json.loads(resp.read().decode("utf-8"))
-    raw = body["choices"][0]["message"]["content"].strip()
+    raw = re.sub(r"<think>.*?</think>", "", body["choices"][0]["message"]["content"], flags=re.DOTALL).strip()
     if raw.startswith("```"):
         raw = re.sub(r"^```(?:json)?\s*", "", raw)
         raw = re.sub(r"\s*```$", "", raw).strip()
@@ -594,15 +612,10 @@ def cmd_plan(args: argparse.Namespace) -> None:
     for db in args.db_paths:
         items.extend(load_components(Path(db)))
 
-    api_key = (
-        args.api_key.strip()
-        or os.environ.get("OPENROUTER_API_KEY", "").strip()
-        or DEFAULT_OPENROUTER_API_KEY
-    )
-
     if args.llm:
+        base_url, model, api_key = _resolve_llm_config(args)
         try:
-            steps = _decompose_goal_llm(args.goal, args.model, api_key)
+            steps = _decompose_goal_llm(args.goal, model, api_key, base_url=base_url)
         except Exception as exc:
             print(f"[Stage 3] LLM step breakdown failed ({exc}); falling back to offline split.")
             steps = _decompose_goal_offline(args.goal)
@@ -647,9 +660,11 @@ def main() -> None:
     p_search.add_argument("--dbs", dest="db_paths", nargs="+", required=True, help="SQLite DB paths")
     p_search.add_argument("--top-k", type=int, default=8, help="Number of results to show")
     p_search.add_argument("--profiled-only", action="store_true", help="Only search Stage 2 profiled items")
-    p_search.add_argument("--llm", action="store_true", help="Synthesize top matches via OpenRouter")
-    p_search.add_argument("--model", default=DEFAULT_MODEL, help="OpenRouter model for --llm")
-    p_search.add_argument("--api-key", default="", help="Optional OpenRouter API key override")
+    p_search.add_argument("--llm", action="store_true", help="Synthesize top matches via LLM")
+    p_search.add_argument("--provider", choices=["openrouter", "ollama"], default="openrouter", help="LLM backend")
+    p_search.add_argument("--base-url", default="", help="Custom OpenAI-compatible chat/completions URL")
+    p_search.add_argument("--model", default="", help="Model ID for --llm")
+    p_search.add_argument("--api-key", default="", help="Optional API key override")
     p_search.set_defaults(func=cmd_search)
 
     p_bundle = sub.add_parser("bundle", help="Trace parents and in-repo call dependencies")
@@ -663,9 +678,11 @@ def main() -> None:
     p_plan.add_argument("--dbs", dest="db_paths", nargs="+", required=True, help="SQLite DB paths")
     p_plan.add_argument("--per-step", type=int, default=3, help="Max code matches per step")
     p_plan.add_argument("--profiled-only", action="store_true", help="Only search Stage 2 profiled items")
-    p_plan.add_argument("--llm", action="store_true", help="Use OpenRouter to break down the goal into steps")
-    p_plan.add_argument("--model", default=DEFAULT_MODEL, help="OpenRouter model for --llm")
-    p_plan.add_argument("--api-key", default="", help="Optional OpenRouter API key override")
+    p_plan.add_argument("--llm", action="store_true", help="Use LLM to break down the goal into steps")
+    p_plan.add_argument("--provider", choices=["openrouter", "ollama"], default="openrouter", help="LLM backend")
+    p_plan.add_argument("--base-url", default="", help="Custom OpenAI-compatible chat/completions URL")
+    p_plan.add_argument("--model", default="", help="Model ID for --llm")
+    p_plan.add_argument("--api-key", default="", help="Optional API key override")
     p_plan.set_defaults(func=cmd_plan)
 
     args = ap.parse_args()

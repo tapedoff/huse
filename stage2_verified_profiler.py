@@ -846,7 +846,7 @@ def verify_card(card: dict, facts: dict, qualified_name: str, file_path: str,
 # ---------------------------------------------------------------------------
 
 def _extract_json_object(text: str) -> dict:
-    cleaned = text.strip()
+    cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
     if cleaned.startswith("```"):
         cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
         cleaned = re.sub(r"\s*```$", "", cleaned).strip()
@@ -862,33 +862,42 @@ def _extract_json_object(text: str) -> dict:
     return parsed
 
 
-def call_openrouter_json(prompt: str, model: str, api_key: str, system: str, temperature: float = 0.1) -> dict:
+def call_openrouter_json(
+    prompt: str,
+    model: str,
+    api_key: str,
+    system: str,
+    temperature: float = 0.1,
+    base_url: str = OPENROUTER_URL,
+) -> dict:
     payload = {
         "model": model,
         "temperature": temperature,
         "response_format": {"type": "json_object"},
         "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}],
     }
-    headers = {"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"}
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
     for use_format in (True, False):
         if not use_format:
             payload.pop("response_format", None)
-        req = urllib.request.Request(OPENROUTER_URL, data=json.dumps(payload).encode("utf-8"),
+        req = urllib.request.Request(base_url, data=json.dumps(payload).encode("utf-8"),
                                      headers=headers, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=180) as resp:
+            with urllib.request.urlopen(req, timeout=300) as resp:
                 body = json.loads(resp.read().decode("utf-8"))
             break
         except urllib.error.HTTPError as exc:
             if exc.code == 400 and use_format:
-                continue  # some free models reject response_format; retry without it
+                continue  # some models/endpoints reject response_format; retry without it
             raise
     choices = body.get("choices") or []
     if not choices:
-        raise ValueError(f"OpenRouter returned no choices: {str(body)[:200]}")
+        raise ValueError(f"LLM endpoint returned no choices: {str(body)[:200]}")
     content = (choices[0].get("message") or {}).get("content")
     if not isinstance(content, str) or not content.strip():
-        raise ValueError("OpenRouter returned empty message content")
+        raise ValueError("LLM endpoint returned empty message content")
     return _extract_json_object(content)
 
 
@@ -945,7 +954,7 @@ RULES (violations are rejected automatically):
 6. Describe only what the numbered lines do. Do not guess about code you cannot see."""
 
 
-def ask_judge(meta: dict, facts: dict, card: dict, model: str, api_key: str) -> dict:
+def ask_judge(meta: dict, facts: dict, card: dict, model: str, api_key: str, base_url: str = OPENROUTER_URL) -> dict:
     prompt = f"""You are a skeptical code reviewer. Someone translated this code into the English card below.
 Do NOT rewrite it. Only find statements that are FALSE, exaggerated, or that omit something important.
 
@@ -957,7 +966,7 @@ CARD:
 
 Return ONLY JSON: {{"verdict": "pass" or "fail", "issues": [{{"start_line": int, "end_line": int, "problem": "..."}}]}}
 Use "fail" only for real, line-cited factual errors. Wording style is not an issue."""
-    result = call_openrouter_json(prompt, model, api_key, "You return strictly valid JSON.", temperature=0.0)
+    result = call_openrouter_json(prompt, model, api_key, "You return strictly valid JSON.", temperature=0.0, base_url=base_url)
     issues = []
     for issue in result.get("issues") or []:
         try:
@@ -1012,7 +1021,7 @@ def init_profile_tables(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
-def save_profile(conn, meta, clean, facts_calls, local_effects, report, model) -> None:
+def save_profile(conn, meta, clean, facts_calls, local_effects, report, model, provider: str = "openrouter") -> None:
     conn.execute(
         """
         INSERT OR REPLACE INTO component_profiles (
@@ -1026,7 +1035,7 @@ def save_profile(conn, meta, clean, facts_calls, local_effects, report, model) -
             meta["id"], meta["sha256"], meta["file_path"], meta["qualified_name"],
             clean["what_it_is"], clean["system_role"], json.dumps(clean["inputs"]),
             json.dumps(clean["outputs"]), json.dumps(clean["behavior_steps"]), json.dumps(facts_calls),
-            clean["side_effects"], "openrouter", model, int(time.time()), VERIFIER_VERSION,
+            clean["side_effects"], provider, model, int(time.time()), VERIFIER_VERSION,
             json.dumps(report), json.dumps(local_effects),
         ),
     )
@@ -1156,9 +1165,13 @@ def load_pending(conn, args) -> list[sqlite3.Row]:
 def main() -> None:
     ap = argparse.ArgumentParser(description="Stage 2 (verified): LLM profiler with deterministic fact-checking")
     ap.add_argument("db_path", help="Path to the Stage 1 SQLite inventory")
-    ap.add_argument("--model", default=DEFAULT_MODEL, help="OpenRouter model ID for writing cards")
-    ap.add_argument("--judge-model", default="", help="Optional second OpenRouter model that reviews each card")
-    ap.add_argument("--api-key", default="", help="OpenRouter key (else OPENROUTER_API_KEY env var, else built-in)")
+    ap.add_argument("--provider", choices=["openrouter", "ollama"], default="openrouter",
+                    help="LLM backend (openrouter or local ollama)")
+    ap.add_argument("--base-url", default="",
+                    help="Custom OpenAI-compatible chat/completions URL (overrides --provider URL)")
+    ap.add_argument("--model", default="", help="Model ID (default: Nemotron on OpenRouter, or nemotron-3-super on Ollama)")
+    ap.add_argument("--judge-model", default="", help="Optional second model that reviews each card")
+    ap.add_argument("--api-key", default="", help="API key (only required for OpenRouter)")
     ap.add_argument("--path-prefix", default="", help="Only profile files starting with this prefix")
     ap.add_argument("--limit", type=int, default=25, help="Max components to profile (0 = all)")
     ap.add_argument("--delay", type=float, default=1.0, help="Seconds to pause between API calls")
@@ -1202,12 +1215,22 @@ def main() -> None:
                 print(json.dumps(printable, indent=2, default=list))
             return
 
-        api_key = args.api_key.strip() or os.environ.get("OPENROUTER_API_KEY", "").strip() or DEFAULT_OPENROUTER_API_KEY
-        if not api_key:
-            raise SystemExit("Error: Set OPENROUTER_API_KEY env var or pass --api-key.")
+        if args.provider == "ollama":
+            ollama_host = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/")
+            if not ollama_host.startswith("http"):
+                ollama_host = "http://" + ollama_host
+            base_url = args.base_url.strip() or f"{ollama_host}/v1/chat/completions"
+            model = args.model.strip() or "nemotron-3-super"
+            api_key = args.api_key.strip() or "ollama"
+        else:
+            base_url = args.base_url.strip() or OPENROUTER_URL
+            model = args.model.strip() or DEFAULT_MODEL
+            api_key = args.api_key.strip() or os.environ.get("OPENROUTER_API_KEY", "").strip() or DEFAULT_OPENROUTER_API_KEY
+            if not api_key and not args.base_url.strip():
+                raise SystemExit("Error: Set OPENROUTER_API_KEY env var, pass --api-key, or use --provider ollama.")
         total = len(pending)
         judge_note = f" | judge: {args.judge_model}" if args.judge_model else ""
-        print(f"[Stage 2] Writer: {args.model}{judge_note} | verifier v{VERIFIER_VERSION} | Pending: {total}")
+        print(f"[Stage 2] Provider: {args.provider} ({model}){judge_note} | verifier v{VERIFIER_VERSION} | Pending: {total}")
 
         completed = reused = failed = 0
         reject_reasons: dict[str, int] = defaultdict(int)
@@ -1246,17 +1269,17 @@ def main() -> None:
                 try:
                     note = (f"\n\nYOUR PREVIOUS ANSWER WAS REJECTED BY THE DETERMINISTIC CHECKER. Fix ALL of these:\n"
                             f"{feedback}") if feedback else ""
-                    raw_card = call_openrouter_json(prompt + note, args.model, api_key, system_msg)
+                    raw_card = call_openrouter_json(prompt + note, model, api_key, system_msg, base_url=base_url)
                     clean, report = verify_card(raw_card, facts, meta["qualified_name"], meta["file_path"],
                                                 args.max_anchor_lines_per_step)
                     if args.judge_model:
-                        judge = ask_judge(meta, facts, clean, args.judge_model, api_key)
+                        judge = ask_judge(meta, facts, clean, args.judge_model, api_key, base_url=base_url)
                         report["judge"] = judge
                         if judge["verdict"] == "fail":
                             raise CardRejected([f"reviewer: L{i['start_line']}-L{i['end_line']} {i['problem']}"
                                                 for i in judge["issues"][:6]])
                     report["attempts"] = attempt
-                    save_profile(conn, meta, clean, facts["call_names"], facts["effects"], report, args.model)
+                    save_profile(conn, meta, clean, facts["call_names"], facts["effects"], report, model, provider=args.provider)
                     completed += 1
                     success = True
                     effects = ",".join(facts["effect_categories"]) or "pure"
