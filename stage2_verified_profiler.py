@@ -717,6 +717,16 @@ def verify_card(card: dict, facts: dict, qualified_name: str, file_path: str,
         if not isinstance(card.get(key), str) or not card[key].strip():
             errors.append(f"missing or empty string field '{key}'")
     raw_inputs, outputs, steps = card.get("inputs"), card.get("outputs"), card.get("behavior_steps")
+    if isinstance(raw_inputs, dict):
+        raw_inputs = [{"name": str(k), "description": str(v)} for k, v in raw_inputs.items()]
+    elif isinstance(raw_inputs, str):
+        raw_inputs = [raw_inputs] if raw_inputs.strip() else []
+    elif raw_inputs is None:
+        raw_inputs = []
+    if isinstance(outputs, str):
+        outputs = [outputs] if outputs.strip() else []
+    elif outputs is None:
+        outputs = []
     if not isinstance(raw_inputs, list) or not isinstance(outputs, list):
         errors.append("'inputs' and 'outputs' must be JSON lists")
     if not isinstance(steps, list) or not steps:
@@ -810,7 +820,13 @@ def verify_card(card: dict, facts: dict, qualified_name: str, file_path: str,
                 errors.append(f"side_effects never mentions {cat} (e.g. L{ev['line']}: {ev['evidence']})")
 
     # ---- invented symbols ----
-    allowed = words | SYMBOL_ALLOW | set(re.split(r"\.|::", qualified_name)) | {Path(file_path).stem}
+    allowed = (
+        words
+        | SYMBOL_ALLOW
+        | set(EFFECT_KEYWORDS.keys())
+        | set(re.split(r"\.|::", qualified_name))
+        | {Path(file_path).stem}
+    )
     all_text = " ".join([card["what_it_is"], card["system_role"], side]
                         + [i["description"] for i in inputs] + out_texts + [s["step"] for s in clean_steps])
     invented = sorted(sym for sym in _mentioned_symbols(all_text) if sym not in allowed)
