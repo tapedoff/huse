@@ -8,4 +8,6 @@ __pycache__/
 *.db
 .DS_Store
 CODEBASE_MAP.html
+ALL_4_REPOS_MAP.html
 SYSTEM_MAP.md
+inventories/

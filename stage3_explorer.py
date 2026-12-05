@@ -9,12 +9,15 @@ Reads one or more Stage 1 + Stage 2 SQLite inventories and provides three comman
 """
 
 import argparse
+import array
+import hashlib
 import html
 import json
 import math
 import os
 import re
 import sqlite3
+import time
 import urllib.error
 import urllib.request
 from collections import defaultdict
@@ -61,14 +64,19 @@ def load_components(db_path: Path) -> list[dict]:
     try:
         has_profiles = _has_profiles_table(conn)
         if has_profiles:
+            pcols = {r[1] for r in conn.execute("PRAGMA table_info(component_profiles)").fetchall()}
+            local_fx_expr = "p.local_effects_json" if "local_effects_json" in pcols else "NULL"
+            trans_fx_expr = "p.transitive_effects_json" if "transitive_effects_json" in pcols else "NULL"
             rows = conn.execute(
-                """
+                f"""
                 SELECT
                     c.id, c.name, c.qualified_name, c.scope, c.parent_id, c.parent_link,
                     c.type, c.language, c.file_path, c.start_line, c.end_line,
                     c.sha256, c.tainted, c.raw_code,
                     p.what_it_is, p.system_role, p.inputs_json, p.outputs_json,
-                    p.behavior_steps_json, p.static_calls_json, p.side_effects
+                    p.behavior_steps_json, p.static_calls_json, p.side_effects,
+                    {local_fx_expr} AS local_effects_json,
+                    {trans_fx_expr} AS transitive_effects_json
                 FROM components c
                 LEFT JOIN component_profiles p ON c.id = p.component_id
                 ORDER BY c.file_path, c.start_line
@@ -83,7 +91,8 @@ def load_components(db_path: Path) -> list[dict]:
                     c.sha256, c.tainted, c.raw_code,
                     NULL AS what_it_is, NULL AS system_role, NULL AS inputs_json,
                     NULL AS outputs_json, NULL AS behavior_steps_json,
-                    NULL AS static_calls_json, NULL AS side_effects
+                    NULL AS static_calls_json, NULL AS side_effects,
+                    NULL AS local_effects_json, NULL AS transitive_effects_json
                 FROM components c
                 ORDER BY c.file_path, c.start_line
                 """
@@ -94,6 +103,16 @@ def load_components(db_path: Path) -> list[dict]:
     repo = _repo_label(db_path)
     items = []
     for r in rows:
+        local_fx = _safe_json_loads(r["local_effects_json"], [])
+        trans_fx = _safe_json_loads(r["transitive_effects_json"], {})
+        if isinstance(trans_fx, dict) and "all" in trans_fx:
+            effect_cats = set(trans_fx.get("all") or [])
+            truly_pure = bool(trans_fx.get("truly_pure", not effect_cats))
+        else:
+            effect_cats = {
+                e["category"] for e in local_fx if isinstance(e, dict) and e.get("category")
+            }
+            truly_pure = bool(r["what_it_is"]) and not effect_cats
         items.append({
             "repo": repo,
             "db_path": str(db_path),
@@ -118,6 +137,8 @@ def load_components(db_path: Path) -> list[dict]:
             "behavior_steps": _safe_json_loads(r["behavior_steps_json"], []),
             "static_calls": _safe_json_loads(r["static_calls_json"], []),
             "side_effects": r["side_effects"] or "",
+            "effect_categories": effect_cats,
+            "truly_pure": truly_pure,
             "profiled": bool(r["what_it_is"]),
         })
     return items
@@ -284,11 +305,76 @@ def _query_terms(query: str) -> list[str]:
     return _tokenize(split_camel)
 
 
+def _flatten_io(entries: list) -> str:
+    parts = []
+    for e in entries or []:
+        if isinstance(e, dict):
+            name = str(e.get("name", "")).strip()
+            meaning = str(e.get("meaning", "")).strip()
+            parts.append(f"{name}: {meaning}" if name and meaning else (name or meaning))
+        else:
+            s = str(e).strip()
+            if s:
+                parts.append(s)
+    return " ".join(parts)
+
+
+def _is_test_file(file_path: str) -> bool:
+    p = Path(file_path)
+    return any(part in ("tests", "test", "__tests__") for part in p.parts) or p.name.startswith("test_")
+
+
+def _parse_csv_set(raw: str) -> set[str]:
+    return {x.strip().lower() for x in (raw or "").split(",") if x.strip()}
+
+
+def _ast_pattern_matches(raw_code: str, language: str, pattern: str) -> bool:
+    try:
+        from ast_grep_py import SgRoot
+    except ImportError as exc:
+        raise SystemExit("Error: --ast-pattern requires ast-grep-py: pip install ast-grep-py") from exc
+    if not raw_code:
+        return False
+    lang_map = {"python": "python", "c": "c", "cpp": "cpp", "rust": "rust", "bash": "bash"}
+    sg_lang = lang_map.get((language or "").lower())
+    if not sg_lang:
+        return False
+    try:
+        return SgRoot(raw_code, sg_lang).root().find(pattern=pattern) is not None
+    except Exception:
+        return False
+
+
+def _filter_by_actions(items: list[dict], args: argparse.Namespace) -> list[dict]:
+    """Deterministic AST/effect action filter (never fooled by comments)."""
+    pure_only = getattr(args, "pure_only", False)
+    req_fx = _parse_csv_set(getattr(args, "require_effect", ""))
+    exc_fx = _parse_csv_set(getattr(args, "exclude_effect", ""))
+    ast_pat = (getattr(args, "ast_pattern", "") or "").strip()
+
+    if not (pure_only or req_fx or exc_fx or ast_pat):
+        return items
+
+    out = []
+    for item in items:
+        cats = item.get("effect_categories") or set()
+        if pure_only and not (item["profiled"] and item.get("truly_pure", False)):
+            continue
+        if req_fx and not (item["profiled"] and req_fx.issubset(cats)):
+            continue
+        if exc_fx and (exc_fx & cats):
+            continue
+        if ast_pat and not _ast_pattern_matches(item.get("raw_code", ""), item.get("language", ""), ast_pat):
+            continue
+        out.append(item)
+    return out
+
+
 def _score_component(item: dict, terms: list[str], idf: dict[str, float]) -> tuple[float, list[str]]:
     fields = {
         "name": (f"{item['qualified_name']} {item['file_path']}", 2.5),
         "summary": (f"{item['what_it_is']} {item['system_role']}", 2.2),
-        "io": (" ".join(item["inputs"] + item["outputs"]), 1.5),
+        "io": (f"{_flatten_io(item['inputs'])} {_flatten_io(item['outputs'])}", 1.5),
         "steps": (" ".join(str(s.get("step", "")) for s in item["behavior_steps"]), 1.2),
         "calls": (" ".join(item["static_calls"]) + " " + item["side_effects"], 1.0),
     }
@@ -313,8 +399,17 @@ def _score_component(item: dict, terms: list[str], idf: dict[str, float]) -> tup
     return score, sorted(matched_terms)
 
 
-def rank_components(items: list[dict], query: str, only_profiled: bool = False) -> list[tuple[float, list[str], dict]]:
-    pool = [i for i in items if not only_profiled or i["profiled"]]
+def rank_components(
+    items: list[dict],
+    query: str,
+    only_profiled: bool = False,
+    include_tests: bool = False,
+) -> list[tuple[float, list[str], dict]]:
+    pool = [
+        i for i in items
+        if (not only_profiled or i["profiled"])
+        and (include_tests or not _is_test_file(i["file_path"]))
+    ]
     terms = _query_terms(query)
     if not terms or not pool:
         return []
@@ -327,7 +422,8 @@ def rank_components(items: list[dict], query: str, only_profiled: bool = False) 
             item["file_path"],
             item["what_it_is"],
             item["system_role"],
-            " ".join(item["inputs"] + item["outputs"]),
+            _flatten_io(item["inputs"]),
+            _flatten_io(item["outputs"]),
             " ".join(str(s.get("step", "")) for s in item["behavior_steps"]),
             " ".join(item["static_calls"]),
         ]).lower()
@@ -344,6 +440,347 @@ def rank_components(items: list[dict], query: str, only_profiled: bool = False) 
             scored.append((score, matched, item))
     scored.sort(key=lambda x: x[0], reverse=True)
     return scored
+
+
+# ---------------------------------------------------------------------------
+# 2B. VECTOR EMBEDDINGS + HYBRID SEARCH + ANTI-BAD-MATCH GUARDRAILS
+# ---------------------------------------------------------------------------
+
+OPENROUTER_EMBED_URL = "https://openrouter.ai/api/v1/embeddings"
+DEFAULT_OLLAMA_EMBED_MODEL = "nomic-embed-text"
+DEFAULT_OPENROUTER_EMBED_MODEL = "openai/text-embedding-3-small"
+
+
+def _init_embeddings_table(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS component_embeddings (
+            component_id INTEGER PRIMARY KEY,
+            model TEXT NOT NULL,
+            text_hash TEXT NOT NULL,
+            dim INTEGER NOT NULL,
+            vector BLOB NOT NULL,
+            updated_at INTEGER NOT NULL
+        )
+        """
+    )
+    conn.commit()
+
+
+def _pack_vector(vec: list[float]) -> bytes:
+    norm = math.sqrt(sum(x * x for x in vec))
+    if norm > 0:
+        vec = [x / norm for x in vec]
+    return array.array("f", vec).tobytes()
+
+
+def _unpack_vector(blob: bytes) -> array.array:
+    arr = array.array("f")
+    arr.frombytes(blob)
+    return arr
+
+
+def _dot(a: array.array, b: array.array) -> float:
+    return sum(x * y for x, y in zip(a, b))
+
+
+def _build_embed_text(item: dict) -> str:
+    header = f"{item['repo']} | {item['file_path']} :: {item['qualified_name']} ({item['type']})"
+    if item["profiled"]:
+        steps = "; ".join(str(s.get("step", "")).strip() for s in item["behavior_steps"][:12])
+        parts = [
+            header,
+            f"What it is: {item['what_it_is']}",
+            f"Role: {item['system_role']}" if item["system_role"] else "",
+            f"Inputs: {_flatten_io(item['inputs'])}" if item["inputs"] else "",
+            f"Outputs: {_flatten_io(item['outputs'])}" if item["outputs"] else "",
+            f"Steps: {steps}" if steps else "",
+            f"Side effects: {item['side_effects']}" if item["side_effects"] else "",
+        ]
+        return "\n".join(p for p in parts if p)[:4000]
+    snippet = (item.get("raw_code") or "")[:1200]
+    return f"{header}\n{snippet}"
+
+
+def _resolve_embed_config(args: argparse.Namespace) -> tuple[str, str, str, str]:
+    provider = getattr(args, "embed_provider", "") or getattr(args, "provider", "ollama")
+    if provider == "ollama":
+        ollama_host = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/")
+        if not ollama_host.startswith("http"):
+            ollama_host = "http://" + ollama_host
+        base_url = (getattr(args, "embed_base_url", "") or getattr(args, "base_url", "")).strip()
+        if not base_url:
+            base_url = f"{ollama_host}/v1/embeddings"
+        model = (getattr(args, "embed_model", "") or getattr(args, "model", "")).strip() or DEFAULT_OLLAMA_EMBED_MODEL
+        api_key = (getattr(args, "api_key", "") or "").strip() or "ollama"
+        return provider, base_url, model, api_key
+    base_url = (getattr(args, "embed_base_url", "") or getattr(args, "base_url", "")).strip() or OPENROUTER_EMBED_URL
+    model = (getattr(args, "embed_model", "") or getattr(args, "model", "")).strip() or DEFAULT_OPENROUTER_EMBED_MODEL
+    api_key = (getattr(args, "api_key", "") or "").strip() or os.environ.get("OPENROUTER_API_KEY", "").strip()
+    return provider, base_url, model, api_key
+
+
+def _fetch_embeddings(texts: list[str], model: str, api_key: str, base_url: str) -> list[list[float]]:
+    """Fetch embeddings via OpenAI-compatible /v1/embeddings (with Ollama /api/embeddings fallback)."""
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    payload = {"model": model, "input": texts}
+    req = urllib.request.Request(base_url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=180) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+        data = sorted(body["data"], key=lambda x: x.get("index", 0))
+        return [d["embedding"] for d in data]
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404 and "/v1/embeddings" in base_url:
+            # Older Ollama versions expose /api/embeddings (single prompt per request).
+            legacy_url = base_url.replace("/v1/embeddings", "/api/embeddings")
+            out = []
+            for t in texts:
+                lreq = urllib.request.Request(
+                    legacy_url,
+                    data=json.dumps({"model": model, "prompt": t}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(lreq, timeout=180) as lresp:
+                    lbody = json.loads(lresp.read().decode("utf-8"))
+                out.append(lbody["embedding"])
+            return out
+        raise
+
+
+def load_embeddings(db_path: Path, model: str = "") -> dict[int, tuple[str, array.array]]:
+    conn = sqlite3.connect(str(db_path))
+    try:
+        has = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='component_embeddings'"
+        ).fetchone()
+        if not has:
+            return {}
+        if model:
+            rows = conn.execute(
+                "SELECT component_id, model, vector FROM component_embeddings WHERE model = ?",
+                (model,),
+            ).fetchall()
+        else:
+            rows = conn.execute("SELECT component_id, model, vector FROM component_embeddings").fetchall()
+        return {r[0]: (r[1], _unpack_vector(r[2])) for r in rows}
+    finally:
+        conn.close()
+
+
+def cmd_embed(args: argparse.Namespace) -> None:
+    provider, base_url, model, api_key = _resolve_embed_config(args)
+    if provider == "openrouter" and not api_key:
+        raise SystemExit("Error: Set OPENROUTER_API_KEY or pass --api-key (or use --provider ollama).")
+
+    for db in args.db_paths:
+        db_path = Path(db)
+        items = load_components(db_path)
+        if args.profiled_only:
+            items = [i for i in items if i["profiled"]]
+        if not args.include_tests:
+            items = [i for i in items if not _is_test_file(i["file_path"])]
+
+        conn = sqlite3.connect(str(db_path))
+        try:
+            _init_embeddings_table(conn)
+            existing = {
+                r[0]: (r[1], r[2])
+                for r in conn.execute("SELECT component_id, model, text_hash FROM component_embeddings").fetchall()
+            }
+            todo: list[tuple[int, str, str]] = []
+            for item in items:
+                text = _build_embed_text(item)
+                th = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+                prev = existing.get(item["id"])
+                if prev == (model, th):
+                    continue
+                todo.append((item["id"], text, th))
+
+            print(f"[Stage 3 embed] {db_path.name}: {len(todo)} to embed "
+                  f"({len(items) - len(todo)} already up-to-date) | {provider} ({model})")
+            bs = max(1, args.batch_size)
+            done = 0
+            for start in range(0, len(todo), bs):
+                batch = todo[start : start + bs]
+                vecs = _fetch_embeddings([b[1] for b in batch], model, api_key, base_url)
+                now = int(time.time())
+                for (cid, _, th), vec in zip(batch, vecs):
+                    conn.execute(
+                        """
+                        INSERT INTO component_embeddings (component_id, model, text_hash, dim, vector, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(component_id) DO UPDATE SET
+                            model=excluded.model, text_hash=excluded.text_hash,
+                            dim=excluded.dim, vector=excluded.vector, updated_at=excluded.updated_at
+                        """,
+                        (cid, model, th, len(vec), _pack_vector(vec), now),
+                    )
+                conn.commit()
+                done += len(batch)
+                if done % (bs * 5) == 0 or done == len(todo):
+                    print(f"  [{done}/{len(todo)}] embedded in {db_path.name}")
+        finally:
+            conn.close()
+
+
+def _rerank_with_llm(
+    query: str,
+    candidates: list[dict],
+    model: str,
+    api_key: str,
+    base_url: str,
+    min_grade: int = 2,
+) -> list[tuple[int, str, dict]]:
+    """Strict LLM relevance gate (0=unrelated, 1=loose, 2=partial, 3=direct). Drops < min_grade."""
+    compact = []
+    for idx, c in enumerate(candidates):
+        compact.append({
+            "idx": idx,
+            "repo": c["repo"],
+            "qualified_name": c["qualified_name"],
+            "file_path": c["file_path"],
+            "what_it_is": c["what_it_is"] or "(unprofiled)",
+            "system_role": c["system_role"],
+            "side_effects": c["side_effects"],
+        })
+    prompt = (
+        f"QUERY:\n{query}\n\n"
+        f"CANDIDATES:\n{json.dumps(compact, indent=2)}\n\n"
+        "Grade EVERY candidate strictly on whether it actually helps solve the QUERY:\n"
+        "  3 = direct match (clearly implements what the query asks for)\n"
+        "  2 = useful partial building block for the query\n"
+        "  1 = only loosely related / wrong abstraction / boilerplate\n"
+        "  0 = unrelated\n"
+        "Be strict: if none truly fit, give 0 or 1.\n"
+        'Return ONLY JSON: {"grades": [{"idx": 0, "grade": 0, "reason": "short 1-line reason"}]}'
+    )
+    payload = {
+        "model": model,
+        "temperature": 0.0,
+        "messages": [
+            {"role": "system", "content": "Return strictly valid JSON. Be skeptical and reject weak matches."},
+            {"role": "user", "content": prompt},
+        ],
+    }
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    req = urllib.request.Request(base_url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
+    with urllib.request.urlopen(req, timeout=180) as resp:
+        body = json.loads(resp.read().decode("utf-8"))
+    raw = re.sub(r"<think>.*?</think>", "", body["choices"][0]["message"]["content"], flags=re.DOTALL).strip()
+    if raw.startswith("```"):
+        raw = re.sub(r"^```(?:json)?\s*", "", raw)
+        raw = re.sub(r"\s*```$", "", raw).strip()
+    data = json.loads(raw)
+    kept: list[tuple[int, str, dict]] = []
+    for g in data.get("grades", []):
+        idx = int(g.get("idx", -1))
+        grade = int(g.get("grade", 0))
+        reason = str(g.get("reason", "")).strip()
+        if 0 <= idx < len(candidates) and grade >= min_grade:
+            kept.append((grade, reason, candidates[idx]))
+    kept.sort(key=lambda x: x[0], reverse=True)
+    return kept
+
+
+def rank_components_hybrid(
+    items: list[dict],
+    db_paths: list[str],
+    query: str,
+    args: argparse.Namespace,
+) -> list[tuple[float, list[str], dict]]:
+    """Hybrid keyword + vector search with anti-bad-match guardrails:
+      1. Excludes tests/mocks by default (--include-tests to opt in).
+      2. Fuses keyword + cosine similarity via Reciprocal Rank Fusion (RRF).
+      3. Drops weak semantic hits below --min-sim and trailing drop-off > --max-drop.
+      4. Optionally runs --rerank LLM gate to reject false positives.
+    """
+    only_profiled = getattr(args, "profiled_only", False)
+    include_tests = getattr(args, "include_tests", False)
+    action_filtered = _filter_by_actions(items, args)
+    kw_ranked = rank_components(action_filtered, query, only_profiled=only_profiled, include_tests=include_tests)
+
+    if not getattr(args, "semantic", False):
+        return kw_ranked
+
+    _, embed_url, embed_model, embed_key = _resolve_embed_config(args)
+    # Load stored embeddings keyed by (db_path_str, component_id).
+    vecs: dict[tuple[str, int], array.array] = {}
+    for db in db_paths:
+        db_str = str(Path(db))
+        loaded = load_embeddings(Path(db), model=embed_model)
+        for cid, (_, arr) in loaded.items():
+            vecs[(db_str, cid)] = arr
+
+    if not vecs:
+        print(f"[Stage 3] Warning: No embeddings found for model '{embed_model}'. "
+              f"Run `stage3_explorer.py embed` first. Falling back to keyword search.")
+        return kw_ranked
+
+    q_vec = _unpack_vector(_pack_vector(_fetch_embeddings([query], embed_model, embed_key, embed_url)[0]))
+    pool = [
+        i for i in action_filtered
+        if (not only_profiled or i["profiled"])
+        and (include_tests or not _is_test_file(i["file_path"]))
+    ]
+
+    vec_scored: list[tuple[float, dict]] = []
+    for item in pool:
+        v = vecs.get((item["db_path"], item["id"]))
+        if v is not None and len(v) == len(q_vec):
+            vec_scored.append((_dot(q_vec, v), item))
+    vec_scored.sort(key=lambda x: x[0], reverse=True)
+
+    if not vec_scored:
+        return kw_ranked
+
+    min_sim = getattr(args, "min_sim", 0.38)
+    max_drop = getattr(args, "max_drop", 0.15)
+    top_sim = vec_scored[0][0]
+    sim_by_key = {(c["db_path"], c["id"]): sim for sim, c in vec_scored}
+    kw_matched_by_key = {(c["db_path"], c["id"]): matched for _, matched, c in kw_ranked}
+
+    # Build RRF scores over top-60 vector + top-60 keyword candidates.
+    rrf_k = 60.0
+    rrf: dict[tuple[str, int], float] = defaultdict(float)
+    item_by_key: dict[tuple[str, int], dict] = {}
+    for r, (sim, c) in enumerate(vec_scored[:60], start=1):
+        key = (c["db_path"], c["id"])
+        item_by_key[key] = c
+        rrf[key] += 1.0 / (rrf_k + r)
+    for r, (_, _, c) in enumerate(kw_ranked[:60], start=1):
+        key = (c["db_path"], c["id"])
+        item_by_key[key] = c
+        rrf[key] += 1.0 / (rrf_k + r)
+
+    # Anti-bad-match guardrails: hard floor + relative drop-off from top hit.
+    filtered: list[tuple[float, list[str], dict]] = []
+    for key, rrf_score in sorted(rrf.items(), key=lambda x: x[1], reverse=True):
+        sim = sim_by_key.get(key, -1.0)
+        matched = kw_matched_by_key.get(key, [])
+        # Keep only if cosine passes floor & drop-off, OR has >=2 exact keyword hits.
+        passes_vec = sim >= min_sim and (top_sim - sim) <= max_drop
+        passes_kw = len(matched) >= 2
+        if not (passes_vec or passes_kw):
+            continue
+        tags = ([f"sim={sim:.2f}"] if sim >= 0 else []) + matched
+        filtered.append((rrf_score, tags, item_by_key[key]))
+
+    if getattr(args, "rerank", False) and filtered:
+        base_url, llm_model, api_key = _resolve_llm_config(args)
+        cands = [c for _, _, c in filtered[:15]]
+        try:
+            kept = _rerank_with_llm(query, cands, llm_model, api_key, base_url=base_url)
+            return [(float(grade), [f"rerank={grade}/3", reason], c) for grade, reason, c in kept]
+        except Exception as exc:
+            print(f"[Stage 3] Rerank failed ({exc}); returning hybrid-filtered matches.")
+
+    return filtered
 
 
 def _resolve_llm_config(args: argparse.Namespace) -> tuple[str, str, str]:
@@ -418,11 +855,11 @@ def cmd_search(args: argparse.Namespace) -> None:
     for db in args.db_paths:
         items.extend(load_components(Path(db)))
 
-    ranked = rank_components(items, args.query, only_profiled=args.profiled_only)
+    ranked = rank_components_hybrid(items, args.db_paths, args.query, args)
     top = ranked[: args.top_k]
 
     if not top:
-        print(f"No matching components found for: {args.query!r}")
+        print(f"[GAP] No strong matching components found for: {args.query!r}")
         if not args.profiled_only:
             unprofiled = sum(1 for i in items if not i["profiled"])
             if unprofiled:
@@ -628,7 +1065,7 @@ def cmd_plan(args: argparse.Namespace) -> None:
 
     for idx, step in enumerate(steps, start=1):
         print(f"\nStep {idx}: {step}")
-        ranked = rank_components(items, step, only_profiled=args.profiled_only)
+        ranked = rank_components_hybrid(items, args.db_paths, step, args)
         top = ranked[: args.per_step]
         if not top:
             print("  [GAP] No matching component found in indexed repos — write this piece.")
@@ -655,15 +1092,47 @@ def main() -> None:
     p_map.add_argument("--title", default="", help="Optional map title")
     p_map.set_defaults(func=cmd_map)
 
+    p_embed = sub.add_parser("embed", help="Compute & store vector embeddings inside Stage 1/2 SQLite DBs")
+    p_embed.add_argument("db_paths", nargs="+", help="One or more Stage 1/2 SQLite DBs")
+    p_embed.add_argument("--provider", choices=["ollama", "openrouter"], default="ollama",
+                         help="Embedding backend (default: ollama)")
+    p_embed.add_argument("--base-url", default="", help="Custom /v1/embeddings URL")
+    p_embed.add_argument("--model", default="", help="Embedding model (default: nomic-embed-text on Ollama)")
+    p_embed.add_argument("--api-key", default="", help="API key (only required for OpenRouter)")
+    p_embed.add_argument("--batch-size", type=int, default=32, help="Texts per embedding API request")
+    p_embed.add_argument("--profiled-only", action="store_true", help="Only embed Stage 2 profiled items")
+    p_embed.add_argument("--include-tests", action="store_true", help="Also embed test files")
+    p_embed.set_defaults(func=cmd_embed)
+
     p_search = sub.add_parser("search", help="Search across one or more repo SQLite DBs")
     p_search.add_argument("query", help="Plain-English goal or capability to search for")
     p_search.add_argument("--dbs", dest="db_paths", nargs="+", required=True, help="SQLite DB paths")
     p_search.add_argument("--top-k", type=int, default=8, help="Number of results to show")
     p_search.add_argument("--profiled-only", action="store_true", help="Only search Stage 2 profiled items")
+    p_search.add_argument("--include-tests", action="store_true", help="Include test/mock files (excluded by default)")
+    p_search.add_argument("--require-effect", default="",
+                          help="Comma-separated AST effect categories required (e.g. network,file_io)")
+    p_search.add_argument("--exclude-effect", default="",
+                          help="Comma-separated AST effect categories to block (e.g. file_io,subprocess)")
+    p_search.add_argument("--pure-only", action="store_true",
+                          help="Only keep components verified as truly pure (no local/transitive side effects)")
+    p_search.add_argument("--ast-pattern", default="",
+                          help="Structural ast-grep pattern the real code must match (ignores comments)")
+    p_search.add_argument("--semantic", action="store_true", help="Use hybrid vector + keyword search")
+    p_search.add_argument("--embed-provider", choices=["ollama", "openrouter"], default="ollama",
+                          help="Embedding backend for --semantic (default: ollama)")
+    p_search.add_argument("--embed-base-url", default="", help="Custom /v1/embeddings URL")
+    p_search.add_argument("--embed-model", default="", help="Embedding model ID")
+    p_search.add_argument("--min-sim", type=float, default=0.38,
+                          help="Minimum cosine similarity floor to block bad matches (default: 0.38)")
+    p_search.add_argument("--max-drop", type=float, default=0.15,
+                          help="Max similarity drop below the top hit before cutting off (default: 0.15)")
+    p_search.add_argument("--rerank", action="store_true",
+                          help="Strict LLM 0-3 relevance gate on top candidates (drops < 2)")
     p_search.add_argument("--llm", action="store_true", help="Synthesize top matches via LLM")
     p_search.add_argument("--provider", choices=["openrouter", "ollama"], default="openrouter", help="LLM backend")
     p_search.add_argument("--base-url", default="", help="Custom OpenAI-compatible chat/completions URL")
-    p_search.add_argument("--model", default="", help="Model ID for --llm")
+    p_search.add_argument("--model", default="", help="Model ID for --llm / --rerank")
     p_search.add_argument("--api-key", default="", help="Optional API key override")
     p_search.set_defaults(func=cmd_search)
 
@@ -678,10 +1147,30 @@ def main() -> None:
     p_plan.add_argument("--dbs", dest="db_paths", nargs="+", required=True, help="SQLite DB paths")
     p_plan.add_argument("--per-step", type=int, default=3, help="Max code matches per step")
     p_plan.add_argument("--profiled-only", action="store_true", help="Only search Stage 2 profiled items")
+    p_plan.add_argument("--include-tests", action="store_true", help="Include test/mock files (excluded by default)")
+    p_plan.add_argument("--require-effect", default="",
+                        help="Comma-separated AST effect categories required (e.g. network,file_io)")
+    p_plan.add_argument("--exclude-effect", default="",
+                        help="Comma-separated AST effect categories to block (e.g. file_io,subprocess)")
+    p_plan.add_argument("--pure-only", action="store_true",
+                        help="Only keep components verified as truly pure (no local/transitive side effects)")
+    p_plan.add_argument("--ast-pattern", default="",
+                        help="Structural ast-grep pattern the real code must match (ignores comments)")
+    p_plan.add_argument("--semantic", action="store_true", help="Use hybrid vector + keyword search")
+    p_plan.add_argument("--embed-provider", choices=["ollama", "openrouter"], default="ollama",
+                          help="Embedding backend for --semantic (default: ollama)")
+    p_plan.add_argument("--embed-base-url", default="", help="Custom /v1/embeddings URL")
+    p_plan.add_argument("--embed-model", default="", help="Embedding model ID")
+    p_plan.add_argument("--min-sim", type=float, default=0.38,
+                          help="Minimum cosine similarity floor to block bad matches (default: 0.38)")
+    p_plan.add_argument("--max-drop", type=float, default=0.15,
+                          help="Max similarity drop below the top hit before cutting off (default: 0.15)")
+    p_plan.add_argument("--rerank", action="store_true",
+                          help="Strict LLM 0-3 relevance gate on top candidates (drops < 2)")
     p_plan.add_argument("--llm", action="store_true", help="Use LLM to break down the goal into steps")
     p_plan.add_argument("--provider", choices=["openrouter", "ollama"], default="openrouter", help="LLM backend")
     p_plan.add_argument("--base-url", default="", help="Custom OpenAI-compatible chat/completions URL")
-    p_plan.add_argument("--model", default="", help="Model ID for --llm")
+    p_plan.add_argument("--model", default="", help="Model ID for --llm / --rerank")
     p_plan.add_argument("--api-key", default="", help="Optional API key override")
     p_plan.set_defaults(func=cmd_plan)
 

@@ -38,7 +38,10 @@ import urllib.request
 from collections import defaultdict, deque
 from pathlib import Path
 
-from tree_sitter_language_pack import get_parser
+try:
+    from tree_sitter_language_pack import get_parser
+except ImportError:  # pragma: no cover - only needed when parsing components
+    get_parser = None
 
 try:  # optional: only needed for --effect-rules
     from ast_grep_py import SgRoot
@@ -825,7 +828,7 @@ def verify_card(card: dict, facts: dict, qualified_name: str, file_path: str,
         | SYMBOL_ALLOW
         | set(EFFECT_KEYWORDS.keys())
         | set(re.split(r"\.|::", qualified_name))
-        | {Path(file_path).stem}
+        | {Path(p).stem for p in Path(file_path).parts}
     )
     all_text = " ".join([card["what_it_is"], card["system_role"], side]
                         + [i["description"] for i in inputs] + out_texts + [s["step"] for s in clean_steps])
@@ -1150,10 +1153,119 @@ def propagate_effects(conn: sqlite3.Connection, max_depth: int = 4) -> int:
 
 
 # ---------------------------------------------------------------------------
+# Graph-ranked ordering (PageRank over the in-repo call/reference graph)
+# ---------------------------------------------------------------------------
+
+CALL_TOKEN_RX = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+SKIP_CALL_NAMES = frozenset({
+    # Python dunders
+    "__init__", "__new__", "__del__", "__repr__", "__str__", "__len__",
+    "__getitem__", "__setitem__", "__delitem__", "__iter__", "__next__",
+    "__call__", "__enter__", "__exit__", "__eq__", "__ne__", "__lt__",
+    "__le__", "__gt__", "__ge__", "__hash__", "__bool__", "__contains__",
+    # Builtins & ubiquitous stdlib/container/tensor/logging methods
+    "list", "dict", "set", "str", "int", "float", "bool", "tuple", "bytes",
+    "len", "sum", "min", "max", "abs", "all", "any", "zip", "map", "filter",
+    "range", "open", "print", "type", "super", "sorted", "reversed", "enumerate",
+    "isinstance", "issubclass", "hasattr", "getattr", "setattr", "delattr",
+    "id", "hash", "repr", "format", "next", "iter", "round", "pow", "divmod",
+    "eval", "exec", "input", "object",
+    "get", "put", "pop", "add", "clear", "copy", "keys", "values", "items",
+    "update", "append", "extend", "insert", "remove", "read", "write", "close",
+    "flush", "join", "split", "strip", "replace", "find", "index", "count",
+    "info", "debug", "warning", "error", "exception", "critical", "log",
+    "to", "cpu", "cuda", "numpy", "item", "clone", "detach", "view", "reshape",
+    "mean", "std", "zeros", "ones", "empty", "tensor", "array", "register",
+    "result", "readline", "readlines", "clip", "send", "recv", "wait", "sleep",
+    "now", "time", "path", "exists", "mkdir", "glob", "resolve", "decode", "encode",
+})
+
+
+def compute_pagerank(
+    conn: sqlite3.Connection,
+    damping: float = 0.85,
+    iterations: int = 25,
+    max_ambiguous: int = 12,
+) -> dict[int, float]:
+    """Compute PageRank centrality over all components in the SQLite inventory.
+
+    Builds a lightweight call/reference graph (no LLM or tree-sitter required):
+      * Edges from caller -> callee when a symbol name in raw_code matches a
+        known component name (preferring same-file definitions; skipping
+        overly generic names shared by more than `max_ambiguous` components).
+      * Edges from method -> parent class (via parent_id) so widely used
+        methods reinforce their owning class.
+    """
+    comp_cols = {row[1] for row in conn.execute("PRAGMA table_info(components)")}
+    parent_expr = "parent_id" if "parent_id" in comp_cols else "NULL"
+    rows = conn.execute(
+        f"SELECT id, name, file_path, {parent_expr} AS parent_id, raw_code "
+        "FROM components WHERE raw_code IS NOT NULL"
+    ).fetchall()
+    if not rows:
+        return {}
+
+    nodes: list[int] = []
+    by_name: dict[str, list[int]] = defaultdict(list)
+    by_file_name: dict[tuple[str, str], list[int]] = defaultdict(list)
+    for r in rows:
+        cid = r["id"]
+        name = r["name"] or ""
+        fpath = r["file_path"] or ""
+        nodes.append(cid)
+        if name and name not in SKIP_CALL_NAMES:
+            by_file_name[(fpath, name)].append(cid)
+            parts = Path(fpath).parts
+            is_test = any(p in ("tests", "test", "__tests__") for p in parts) or Path(fpath).name.startswith("test_")
+            if not is_test:
+                by_name[name].append(cid)
+
+    node_set = set(nodes)
+    out_edges: dict[int, list[int]] = {}
+    for r in rows:
+        cid = r["id"]
+        fpath = r["file_path"]
+        targets: set[int] = set()
+        pid = r["parent_id"]
+        if pid is not None and pid in node_set and pid != cid:
+            targets.add(pid)
+        for sym in set(CALL_TOKEN_RX.findall(r["raw_code"] or "")):
+            if sym in SKIP_CALL_NAMES:
+                continue
+            local_hits = by_file_name.get((fpath, sym))
+            if local_hits:
+                for t in local_hits:
+                    if t != cid:
+                        targets.add(t)
+                continue
+            global_hits = by_name.get(sym)
+            if global_hits and len(global_hits) <= max_ambiguous:
+                for t in global_hits:
+                    if t != cid:
+                        targets.add(t)
+        out_edges[cid] = list(targets)
+
+    n = len(nodes)
+    rank = {cid: 1.0 / n for cid in nodes}
+    for _ in range(iterations):
+        dangling = sum(rank[cid] for cid in nodes if not out_edges[cid])
+        base = (1.0 - damping) / n + damping * dangling / n
+        new_rank = {cid: base for cid in nodes}
+        for cid in nodes:
+            tgts = out_edges[cid]
+            if tgts:
+                share = damping * rank[cid] / len(tgts)
+                for t in tgts:
+                    new_rank[t] += share
+        rank = new_rank
+    return rank
+
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
-def load_pending(conn, args) -> list[sqlite3.Row]:
+def load_pending(conn, args, ranks: dict[int, float] | None = None) -> list[sqlite3.Row]:
     comp_cols = {row[1] for row in conn.execute("PRAGMA table_info(components)")}
     tainted_expr = "c.tainted" if "tainted" in comp_cols else "0"
     where = ["c.raw_code IS NOT NULL"]
@@ -1175,6 +1287,10 @@ def load_pending(conn, args) -> list[sqlite3.Row]:
         ORDER BY c.file_path, c.start_line
     """
     rows = conn.execute(query, params).fetchall()
+    if getattr(args, "order", "file") == "pagerank":
+        if ranks is None:
+            ranks = compute_pagerank(conn)
+        rows.sort(key=lambda r: (-ranks.get(r["id"], 0.0), r["file_path"], r["start_line"]))
     return rows[: args.limit] if args.limit > 0 else rows
 
 
@@ -1189,6 +1305,8 @@ def main() -> None:
     ap.add_argument("--judge-model", default="", help="Optional second model that reviews each card")
     ap.add_argument("--api-key", default="", help="API key (only required for OpenRouter)")
     ap.add_argument("--path-prefix", default="", help="Only profile files starting with this prefix")
+    ap.add_argument("--order", choices=["file", "pagerank"], default="file",
+                    help="Order to profile components: alphabetical by file (default) or PageRank centrality")
     ap.add_argument("--limit", type=int, default=25, help="Max components to profile (0 = all)")
     ap.add_argument("--delay", type=float, default=1.0, help="Seconds to pause between API calls")
     ap.add_argument("--max-attempts", type=int, default=3, help="LLM attempts per component")
@@ -1200,6 +1318,8 @@ def main() -> None:
     ap.add_argument("--effect-rules", default="", help="JSON file of extra ast-grep side-effect rules")
     ap.add_argument("--redo-unverified", action="store_true",
                     help="Re-profile cards made by older versions (no deterministic verification)")
+    ap.add_argument("--show-top", type=int, default=0, metavar="N",
+                    help="Print the top N most central components by PageRank and exit (no API calls)")
     ap.add_argument("--show-facts", type=int, default=0, metavar="N",
                     help="Print deterministic facts for N pending components and exit (no API calls)")
     ap.add_argument("--propagate-only", action="store_true", help="Only recompute transitive side effects")
@@ -1220,7 +1340,39 @@ def main() -> None:
             print(f"[Stage 2] Transitive side effects updated for {propagate_effects(conn)} components")
             return
 
-        pending = load_pending(conn, args)
+        ranks: dict[int, float] | None = None
+        if args.show_top:
+            ranks = compute_pagerank(conn)
+            where = ["c.raw_code IS NOT NULL"]
+            params: list = []
+            if args.path_prefix:
+                where.append("substr(c.file_path, 1, length(?)) = ?")
+                params.extend([args.path_prefix, args.path_prefix])
+            all_rows = conn.execute(
+                f"""
+                SELECT c.id, c.qualified_name, c.type, c.file_path, c.start_line, c.end_line,
+                       CASE WHEN p.component_id IS NOT NULL THEN 1 ELSE 0 END AS profiled
+                FROM components c
+                LEFT JOIN component_profiles p ON c.id = p.component_id
+                WHERE {' AND '.join(where)}
+                """,
+                params,
+            ).fetchall()
+            all_rows.sort(key=lambda r: (-ranks.get(r["id"], 0.0), r["file_path"], r["start_line"]))
+            print(f"[Stage 2] Top {min(args.show_top, len(all_rows))} components by PageRank "
+                  f"(out of {len(all_rows)}):")
+            for i, r in enumerate(all_rows[: args.show_top], start=1):
+                mark = "DONE" if r["profiled"] else "TODO"
+                print(f"  {i:2d}. [{mark}] {ranks.get(r['id'], 0.0):.6f}  "
+                      f"{r['file_path']} :: {r['qualified_name']} (L{r['start_line']}-{r['end_line']})")
+            return
+
+        if args.order == "pagerank":
+            t0 = time.time()
+            ranks = compute_pagerank(conn)
+            print(f"[Stage 2] Ranked {len(ranks)} components by PageRank in {time.time() - t0:.2f}s")
+
+        pending = load_pending(conn, args, ranks=ranks)
 
         if args.show_facts:
             for row in pending[: args.show_facts]:
