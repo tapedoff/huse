@@ -914,6 +914,7 @@ def call_openrouter_json(
     system: str,
     temperature: float = 0.1,
     base_url: str = OPENROUTER_URL,
+    timeout: float = 300.0,
 ) -> dict:
     payload = {
         "model": model,
@@ -930,7 +931,7 @@ def call_openrouter_json(
         req = urllib.request.Request(base_url, data=json.dumps(payload).encode("utf-8"),
                                      headers=headers, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=300) as resp:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
                 body = json.loads(resp.read().decode("utf-8"))
             break
         except urllib.error.HTTPError as exc:
@@ -999,7 +1000,15 @@ RULES (violations are rejected automatically):
 6. Describe only what the numbered lines do. Do not guess about code you cannot see."""
 
 
-def ask_judge(meta: dict, facts: dict, card: dict, model: str, api_key: str, base_url: str = OPENROUTER_URL) -> dict:
+def ask_judge(
+    meta: dict,
+    facts: dict,
+    card: dict,
+    model: str,
+    api_key: str,
+    base_url: str = OPENROUTER_URL,
+    timeout: float = 300.0,
+) -> dict:
     prompt = f"""You are a skeptical code reviewer. Someone translated this code into the English card below.
 Do NOT rewrite it. Only find statements that are FALSE, exaggerated, or that omit something important.
 
@@ -1011,7 +1020,8 @@ CARD:
 
 Return ONLY JSON: {{"verdict": "pass" or "fail", "issues": [{{"start_line": int, "end_line": int, "problem": "..."}}]}}
 Use "fail" only for real, line-cited factual errors. Wording style is not an issue."""
-    result = call_openrouter_json(prompt, model, api_key, "You return strictly valid JSON.", temperature=0.0, base_url=base_url)
+    result = call_openrouter_json(prompt, model, api_key, "You return strictly valid JSON.",
+                                  temperature=0.0, base_url=base_url, timeout=timeout)
     issues = []
     for issue in result.get("issues") or []:
         try:
@@ -1063,6 +1073,30 @@ def init_profile_tables(conn: sqlite3.Connection) -> None:
             conn.execute(f"ALTER TABLE component_profiles ADD COLUMN {col} {col_type}")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_profiles_sha256 ON component_profiles(sha256);")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_profiles_file ON component_profiles(file_path);")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS component_failures (
+            component_id TEXT PRIMARY KEY,
+            sha256 TEXT NOT NULL,
+            verifier_version TEXT NOT NULL,
+            model TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+        """
+    )
+    conn.commit()
+
+
+def save_failure(conn: sqlite3.Connection, meta: dict, model: str, reason: str) -> None:
+    conn.execute(
+        """
+        INSERT OR REPLACE INTO component_failures (
+            component_id, sha256, verifier_version, model, reason, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (meta["id"], meta["sha256"], VERIFIER_VERSION, model, reason[:500], int(time.time())),
+    )
     conn.commit()
 
 
@@ -1084,6 +1118,7 @@ def save_profile(conn, meta, clean, facts_calls, local_effects, report, model, p
             json.dumps(report), json.dumps(local_effects),
         ),
     )
+    conn.execute("DELETE FROM component_failures WHERE component_id = ?", (meta["id"],))
     conn.commit()
 
 
@@ -1291,7 +1326,12 @@ def compute_pagerank(
 # Main
 # ---------------------------------------------------------------------------
 
-def load_pending(conn, args, ranks: dict[int, float] | None = None) -> list[sqlite3.Row]:
+def load_pending(
+    conn,
+    args,
+    ranks: dict[int, float] | None = None,
+    active_model: str = "",
+) -> list[sqlite3.Row]:
     comp_cols = {row[1] for row in conn.execute("PRAGMA table_info(components)")}
     tainted_expr = "c.tainted" if "tainted" in comp_cols else "0"
     where = ["c.raw_code IS NOT NULL"]
@@ -1301,6 +1341,20 @@ def load_pending(conn, args, ranks: dict[int, float] | None = None) -> list[sqli
         params.append(VERIFIER_VERSION)
     else:
         where.append("p.component_id IS NULL")
+    if not getattr(args, "retry_failed", False):
+        if active_model:
+            where.append(
+                "NOT EXISTS (SELECT 1 FROM component_failures f "
+                "WHERE f.component_id = c.id AND f.sha256 = c.sha256 "
+                "AND f.verifier_version = ? AND (f.model = ? OR f.reason LIKE 'parse failure%'))"
+            )
+            params.extend([VERIFIER_VERSION, active_model])
+        else:
+            where.append(
+                "NOT EXISTS (SELECT 1 FROM component_failures f "
+                "WHERE f.component_id = c.id AND f.sha256 = c.sha256 AND f.verifier_version = ?)"
+            )
+            params.append(VERIFIER_VERSION)
     if args.path_prefix:
         where.append("substr(c.file_path, 1, length(?)) = ?")
         params.extend([args.path_prefix, args.path_prefix])
@@ -1321,6 +1375,7 @@ def load_pending(conn, args, ranks: dict[int, float] | None = None) -> list[sqli
 
 
 def main() -> None:
+    run_start = time.time()
     ap = argparse.ArgumentParser(description="Stage 2 (verified): LLM profiler with deterministic fact-checking")
     ap.add_argument("db_path", help="Path to the Stage 1 SQLite inventory")
     ap.add_argument("--provider", choices=["openrouter", "ollama"], default="openrouter",
@@ -1334,6 +1389,10 @@ def main() -> None:
     ap.add_argument("--order", choices=["file", "pagerank"], default="file",
                     help="Order to profile components: alphabetical by file (default) or PageRank centrality")
     ap.add_argument("--limit", type=int, default=25, help="Max components to profile (0 = all)")
+    ap.add_argument("--max-minutes", type=float, default=0.0,
+                    help="Stop cleanly after this many minutes so progress & side effects are saved (0 = unlimited)")
+    ap.add_argument("--deadline-epoch", type=float, default=0.0,
+                    help="Stop cleanly before this Unix timestamp (e.g. Kaggle 12h guard; 0 = unlimited)")
     ap.add_argument("--delay", type=float, default=1.0, help="Seconds to pause between API calls")
     ap.add_argument("--max-attempts", type=int, default=3, help="LLM attempts per component")
     ap.add_argument("--max-anchor-lines-per-step", type=int, default=6,
@@ -1344,6 +1403,8 @@ def main() -> None:
     ap.add_argument("--effect-rules", default="", help="JSON file of extra ast-grep side-effect rules")
     ap.add_argument("--redo-unverified", action="store_true",
                     help="Re-profile cards made by older versions (no deterministic verification)")
+    ap.add_argument("--retry-failed", action="store_true",
+                    help="Re-attempt components that failed deterministic verification or size limits in earlier runs")
     ap.add_argument("--show-top", type=int, default=0, metavar="N",
                     help="Print the top N most central components by PageRank and exit (no API calls)")
     ap.add_argument("--show-facts", type=int, default=0, metavar="N",
@@ -1351,6 +1412,13 @@ def main() -> None:
     ap.add_argument("--propagate-only", action="store_true", help="Only recompute transitive side effects")
     ap.add_argument("--no-propagate", action="store_true", help="Skip transitive side-effect propagation")
     args = ap.parse_args()
+
+    deadlines = []
+    if args.max_minutes > 0:
+        deadlines.append(run_start + args.max_minutes * 60.0)
+    if args.deadline_epoch > 0:
+        deadlines.append(args.deadline_epoch)
+    deadline = min(deadlines) if deadlines else None
 
     custom_rules = []
     if args.effect_rules:
@@ -1398,7 +1466,12 @@ def main() -> None:
             ranks = compute_pagerank(conn)
             print(f"[Stage 2] Ranked {len(ranks)} components by PageRank in {time.time() - t0:.2f}s")
 
-        pending = load_pending(conn, args, ranks=ranks)
+        resolved_model = (
+            (args.model.strip() or "nemotron-3-super")
+            if args.provider == "ollama"
+            else (args.model.strip() or DEFAULT_MODEL)
+        )
+        pending = load_pending(conn, args, ranks=ranks, active_model=resolved_model)
 
         if get_parser is None:
             raise SystemExit(
@@ -1420,23 +1493,32 @@ def main() -> None:
             if not ollama_host.startswith("http"):
                 ollama_host = "http://" + ollama_host
             base_url = args.base_url.strip() or f"{ollama_host}/v1/chat/completions"
-            model = args.model.strip() or "nemotron-3-super"
+            model = resolved_model
             api_key = args.api_key.strip() or "ollama"
         else:
             base_url = args.base_url.strip() or OPENROUTER_URL
-            model = args.model.strip() or DEFAULT_MODEL
+            model = resolved_model
             api_key = args.api_key.strip() or os.environ.get("OPENROUTER_API_KEY", "").strip() or DEFAULT_OPENROUTER_API_KEY
             if not api_key and not args.base_url.strip():
                 raise SystemExit("Error: Set OPENROUTER_API_KEY env var, pass --api-key, or use --provider ollama.")
         total = len(pending)
         judge_note = f" | judge: {args.judge_model}" if args.judge_model else ""
-        print(f"[Stage 2] Provider: {args.provider} ({model}){judge_note} | verifier v{VERIFIER_VERSION} | Pending: {total}")
+        budget_note = f" | time budget: {(deadline - time.time()) / 60.0:.1f}m" if deadline is not None else ""
+        print(f"[Stage 2] Provider: {args.provider} ({model}){judge_note} | verifier v{VERIFIER_VERSION} "
+              f"| Pending: {total}{budget_note}")
 
         completed = reused = failed = 0
+        stopped_by_deadline = False
+        remaining_after_stop = 0
         reject_reasons: dict[str, int] = defaultdict(int)
         system_msg = "Return strictly valid JSON matching the requested schema. Never invent code facts."
 
         for idx, row in enumerate(pending, start=1):
+            if deadline is not None and time.time() >= deadline:
+                stopped_by_deadline = True
+                remaining_after_stop = total - idx + 1
+                break
+
             meta = dict(row)
             label = f"{meta['file_path']} :: {meta['qualified_name']}"
 
@@ -1452,28 +1534,46 @@ def main() -> None:
             except Exception as exc:  # parser failure is recorded, never fatal
                 failed += 1
                 reject_reasons["parse failure"] += 1
+                save_failure(conn, meta, model, f"parse failure: {exc}")
                 print(f"[{idx}/{total}] REJECTED (parse failed: {exc}): {label}")
                 continue
 
             if facts["prompt_line_count"] > args.max_prompt_lines:
                 failed += 1
                 reject_reasons["too large"] += 1
+                save_failure(
+                    conn, meta, model,
+                    f"too large: {facts['prompt_line_count']} > {args.max_prompt_lines}",
+                )
                 print(f"[{idx}/{total}] SKIPPED (prompt {facts['prompt_line_count']} lines > "
                       f"--max-prompt-lines {args.max_prompt_lines}): {label}")
                 continue
 
             prompt = build_prompt(meta, facts, args.max_anchor_lines_per_step)
             feedback, last_err, success = "", "", False
+            permanent_failure = False
 
             for attempt in range(1, args.max_attempts + 1):
+                if deadline is not None and time.time() >= deadline:
+                    stopped_by_deadline = True
+                    remaining_after_stop = total - idx + 1
+                    break
+                req_timeout = min(300.0, max(20.0, deadline - time.time())) if deadline is not None else 300.0
                 try:
                     note = (f"\n\nYOUR PREVIOUS ANSWER WAS REJECTED BY THE DETERMINISTIC CHECKER. Fix ALL of these:\n"
                             f"{feedback}") if feedback else ""
-                    raw_card = call_openrouter_json(prompt + note, model, api_key, system_msg, base_url=base_url)
+                    raw_card = call_openrouter_json(
+                        prompt + note, model, api_key, system_msg,
+                        base_url=base_url, timeout=req_timeout,
+                    )
                     clean, report = verify_card(raw_card, facts, meta["qualified_name"], meta["file_path"],
                                                 args.max_anchor_lines_per_step)
                     if args.judge_model:
-                        judge = ask_judge(meta, facts, clean, args.judge_model, api_key, base_url=base_url)
+                        judge_timeout = min(300.0, max(20.0, deadline - time.time())) if deadline is not None else 300.0
+                        judge = ask_judge(
+                            meta, facts, clean, args.judge_model, api_key,
+                            base_url=base_url, timeout=judge_timeout,
+                        )
                         report["judge"] = judge
                         if judge["verdict"] == "fail":
                             raise CardRejected([f"reviewer: L{i['start_line']}-L{i['end_line']} {i['problem']}"
@@ -1489,28 +1589,42 @@ def main() -> None:
                 except CardRejected as exc:
                     feedback = "\n".join(f"- {e}" for e in exc.errors)
                     last_err = f"checker: {exc.errors[0][:140]}"
+                    permanent_failure = True
                     print(f"    attempt {attempt} rejected: {'; '.join(e[:110] for e in exc.errors[:3])}")
                     time.sleep(1.0)
                 except urllib.error.HTTPError as exc:
                     body = exc.read().decode("utf-8", errors="replace")[:200]
                     last_err = f"HTTP {exc.code}: {body}"
+                    permanent_failure = False
                     print(f"    attempt {attempt} failed: {last_err}")
                     time.sleep(8.0 * attempt if exc.code == 429 else 2.0)
                 except (urllib.error.URLError, TimeoutError) as exc:
                     last_err = f"network error: {exc}"
+                    permanent_failure = False
                     time.sleep(2.0)
                 except (ValueError, KeyError, IndexError, TypeError, json.JSONDecodeError) as exc:
                     feedback = f"- your output was not valid JSON for the schema ({exc})"
                     last_err = f"bad JSON: {exc}"
+                    permanent_failure = True
                     time.sleep(1.0)
                 finally:
                     if args.delay > 0:
                         time.sleep(args.delay)
 
+            if stopped_by_deadline and not success:
+                break
+
             if not success:
                 failed += 1
                 reject_reasons[last_err.split(":")[0] or "unknown"] += 1
+                if permanent_failure and last_err:
+                    save_failure(conn, meta, model, last_err)
                 print(f"[{idx}/{total}] REJECTED ({last_err}): {label}")
+
+        if stopped_by_deadline:
+            elapsed_m = (time.time() - run_start) / 60.0
+            print(f"[Stage 2] Time budget reached cleanly after {elapsed_m:.1f}m "
+                  f"— saving DB with {remaining_after_stop} pending component(s) for next resume run.")
 
         if not args.no_propagate:
             n = propagate_effects(conn)
