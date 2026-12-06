@@ -497,8 +497,8 @@ def _build_embed_text(item: dict) -> str:
             f"Steps: {steps}" if steps else "",
             f"Side effects: {item['side_effects']}" if item["side_effects"] else "",
         ]
-        return "\n".join(p for p in parts if p)[:4000]
-    snippet = (item.get("raw_code") or "")[:1200]
+        return "\n".join(p for p in parts if p)[:1600]
+    snippet = (item.get("raw_code") or "")[:1000]
     return f"{header}\n{snippet}"
 
 
@@ -521,7 +521,7 @@ def _resolve_embed_config(args: argparse.Namespace) -> tuple[str, str, str, str]
 
 
 def _fetch_embeddings(texts: list[str], model: str, api_key: str, base_url: str) -> list[list[float]]:
-    """Fetch embeddings via OpenAI-compatible /v1/embeddings (with Ollama /api/embeddings fallback)."""
+    """Fetch embeddings via OpenAI-compatible /v1/embeddings (with Ollama /api/embeddings & 400 fallback)."""
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
@@ -533,6 +533,12 @@ def _fetch_embeddings(texts: list[str], model: str, api_key: str, base_url: str)
         data = sorted(body["data"], key=lambda x: x.get("index", 0))
         return [d["embedding"] for d in data]
     except urllib.error.HTTPError as exc:
+        if exc.code == 400 and len(texts) > 1:
+            # Retry one-by-one so one oversized text doesn't break the whole batch.
+            return [_fetch_embeddings([t], model, api_key, base_url)[0] for t in texts]
+        if exc.code == 400 and len(texts) == 1 and len(texts[0]) > 400:
+            # Shrink text if it still exceeds the embedding model's context window.
+            return _fetch_embeddings([texts[0][: len(texts[0]) // 2]], model, api_key, base_url)
         if exc.code == 404 and "/v1/embeddings" in base_url:
             # Older Ollama versions expose /api/embeddings (single prompt per request).
             legacy_url = base_url.replace("/v1/embeddings", "/api/embeddings")

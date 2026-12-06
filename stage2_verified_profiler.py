@@ -1375,6 +1375,12 @@ def main() -> None:
 
         pending = load_pending(conn, args, ranks=ranks)
 
+        if get_parser is None:
+            raise SystemExit(
+                "Error: tree-sitter-language-pack is not installed in this Python interpreter. "
+                "Run: python3 -m pip install tree-sitter-language-pack"
+            )
+
         if args.show_facts:
             for row in pending[: args.show_facts]:
                 facts = analyze_component(row["raw_code"], row["language"], row["start_line"],
