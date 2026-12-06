@@ -38,10 +38,35 @@ import urllib.request
 from collections import defaultdict, deque
 from pathlib import Path
 
+_TS_IMPORT_ERR = ""
+get_parser = None
 try:
-    from tree_sitter_language_pack import get_parser
-except ImportError:  # pragma: no cover - only needed when parsing components
-    get_parser = None
+    from tree_sitter_language_pack import get_parser as _tslp_get_parser
+    get_parser = _tslp_get_parser
+except Exception as _ts_exc:  # pragma: no cover - fallback to official tree-sitter grammar wheels
+    _TS_IMPORT_ERR = repr(_ts_exc)
+    try:
+        import importlib as _importlib
+        from tree_sitter import Language as _TSLanguage, Parser as _TSParser
+
+        _TS_LANG_MODS = {
+            "python": "tree_sitter_python",
+            "c": "tree_sitter_c",
+            "cpp": "tree_sitter_cpp",
+            "rust": "tree_sitter_rust",
+            "bash": "tree_sitter_bash",
+        }
+        _TS_PARSER_CACHE: dict[str, object] = {}
+
+        def _wheel_get_parser(lang: str):
+            if lang not in _TS_PARSER_CACHE:
+                mod = _importlib.import_module(_TS_LANG_MODS[lang])
+                _TS_PARSER_CACHE[lang] = _TSParser(_TSLanguage(mod.language()))
+            return _TS_PARSER_CACHE[lang]
+
+        get_parser = _wheel_get_parser
+    except Exception as _ts_exc2:
+        _TS_IMPORT_ERR = f"{_TS_IMPORT_ERR} | wheel fallback: {_ts_exc2!r}"
 
 try:  # optional: only needed for --effect-rules
     from ast_grep_py import SgRoot
@@ -1377,8 +1402,8 @@ def main() -> None:
 
         if get_parser is None:
             raise SystemExit(
-                "Error: tree-sitter-language-pack is not installed in this Python interpreter. "
-                "Run: python3 -m pip install tree-sitter-language-pack"
+                f"Error: No working tree-sitter parser available ({_TS_IMPORT_ERR}). "
+                "Run: python3 -m pip install tree-sitter tree-sitter-python tree-sitter-c tree-sitter-cpp tree-sitter-rust tree-sitter-bash"
             )
 
         if args.show_facts:
