@@ -829,6 +829,7 @@ def verify_card(card: dict, facts: dict, qualified_name: str, file_path: str,
         | set(EFFECT_KEYWORDS.keys())
         | set(re.split(r"\.|::", qualified_name))
         | {Path(p).stem for p in Path(file_path).parts}
+        | {Path(file_path).suffix.lstrip(".")}
     )
     all_text = " ".join([card["what_it_is"], card["system_role"], side]
                         + [i["description"] for i in inputs] + out_texts + [s["step"] for s in clean_steps])
