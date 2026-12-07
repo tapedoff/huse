@@ -452,10 +452,14 @@ DEFAULT_OPENROUTER_EMBED_MODEL = "openai/text-embedding-3-small"
 
 
 def _init_embeddings_table(conn: sqlite3.Connection) -> None:
+    cols = {r[1]: (r[2] or "").upper() for r in conn.execute("PRAGMA table_info(component_embeddings)").fetchall()}
+    if cols and cols.get("component_id") != "TEXT":
+        # Earlier schema mistakenly used INTEGER PRIMARY KEY, which rejects TEXT component IDs.
+        conn.execute("DROP TABLE component_embeddings")
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS component_embeddings (
-            component_id INTEGER PRIMARY KEY,
+            component_id TEXT PRIMARY KEY,
             model TEXT NOT NULL,
             text_hash TEXT NOT NULL,
             dim INTEGER NOT NULL,
@@ -557,7 +561,7 @@ def _fetch_embeddings(texts: list[str], model: str, api_key: str, base_url: str)
         raise
 
 
-def load_embeddings(db_path: Path, model: str = "") -> dict[int, tuple[str, array.array]]:
+def load_embeddings(db_path: Path, model: str = "") -> dict[str, tuple[str, array.array]]:
     conn = sqlite3.connect(str(db_path))
     try:
         has = conn.execute(
@@ -597,7 +601,7 @@ def cmd_embed(args: argparse.Namespace) -> None:
                 r[0]: (r[1], r[2])
                 for r in conn.execute("SELECT component_id, model, text_hash FROM component_embeddings").fetchall()
             }
-            todo: list[tuple[int, str, str]] = []
+            todo: list[tuple[str, str, str]] = []
             for item in items:
                 text = _build_embed_text(item)
                 th = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
