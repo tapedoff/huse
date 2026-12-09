@@ -31,6 +31,7 @@ import json
 import os
 import re
 import sqlite3
+import subprocess
 import textwrap
 import time
 import urllib.error
@@ -763,7 +764,7 @@ def verify_card(card: dict, facts: dict, qualified_name: str, file_path: str,
         raise CardRejected(errors)
 
     # ---- steps: shape, line bounds, order, granularity, coverage ----
-    clean_steps, seen_texts, prev_start = [], set(), start
+    clean_steps, seen_text_ranges, prev_start = [], defaultdict(list), start
     for idx, step in enumerate(steps):
         if not isinstance(step, dict):
             errors.append(f"step {idx + 1} is not an object")
@@ -776,18 +777,35 @@ def verify_card(card: dict, facts: dict, qualified_name: str, file_path: str,
             continue
         if len(desc) < 12:
             errors.append(f"step {idx + 1} description is too short to be meaningful")
-        if desc.lower() in seen_texts:
-            errors.append(f"step {idx + 1} repeats an earlier step's text")
-        seen_texts.add(desc.lower())
         if s_line < start or e_line > end or s_line > e_line:
             errors.append(f"step {idx + 1} cites L{s_line}-L{e_line}, outside the component (L{start}-L{end})")
             continue
+        desc_key = desc.lower()
+        if any(not (e_line < ps or s_line > pe) for ps, pe in seen_text_ranges[desc_key]):
+            errors.append(f"step {idx + 1} repeats an earlier step's text on overlapping lines")
+        seen_text_ranges[desc_key].append((s_line, e_line))
         if s_line < prev_start:
             errors.append(f"step {idx + 1} (L{s_line}) is out of order; steps must follow the code top to bottom")
         prev_start = max(prev_start, s_line)
         clean_steps.append({"step": desc, "start_line": s_line, "end_line": e_line})
 
     anchors = facts["anchors"]
+    # Snap 1-line off-by-one boundary misses (e.g. an `if` or `return` line 1 line outside a step)
+    # when extending by 1 line stays in bounds and preserves non-decreasing start_line order.
+    if clean_steps:
+        for ln in anchors:
+            if any(s["start_line"] <= ln <= s["end_line"] for s in clean_steps):
+                continue
+            for i, s in enumerate(clean_steps):
+                if s["end_line"] + 1 == ln and ln <= end:
+                    s["end_line"] = ln
+                    break
+                if s["start_line"] - 1 == ln and ln >= start:
+                    prev_s = clean_steps[i - 1]["start_line"] if i > 0 else start
+                    if ln >= prev_s:
+                        s["start_line"] = ln
+                        break
+
     owner_counts: dict[int, list[int]] = defaultdict(list)
     uncovered = []
     for ln in anchors:
@@ -1393,6 +1411,12 @@ def main() -> None:
                     help="Stop cleanly after this many minutes so progress & side effects are saved (0 = unlimited)")
     ap.add_argument("--deadline-epoch", type=float, default=0.0,
                     help="Stop cleanly before this Unix timestamp (e.g. Kaggle 12h guard; 0 = unlimited)")
+    ap.add_argument("--request-timeout", type=float, default=300.0,
+                    help="Per-request HTTP timeout in seconds (default: 300)")
+    ap.add_argument("--stall-cmd", default="",
+                    help="Optional shell command to run after consecutive network/timeout errors (e.g. restart Ollama)")
+    ap.add_argument("--stall-threshold", type=int, default=2,
+                    help="Consecutive network/timeout errors before running --stall-cmd (default: 2)")
     ap.add_argument("--delay", type=float, default=1.0, help="Seconds to pause between API calls")
     ap.add_argument("--max-attempts", type=int, default=3, help="LLM attempts per component")
     ap.add_argument("--max-anchor-lines-per-step", type=int, default=6,
@@ -1508,6 +1532,7 @@ def main() -> None:
               f"| Pending: {total}{budget_note}")
 
         completed = reused = failed = 0
+        consecutive_net_errors = 0
         stopped_by_deadline = False
         remaining_after_stop = 0
         reject_reasons: dict[str, int] = defaultdict(int)
@@ -1558,7 +1583,8 @@ def main() -> None:
                     stopped_by_deadline = True
                     remaining_after_stop = total - idx + 1
                     break
-                req_timeout = min(300.0, max(20.0, deadline - time.time())) if deadline is not None else 300.0
+                base_timeout = max(20.0, float(args.request_timeout))
+                req_timeout = min(base_timeout, max(20.0, deadline - time.time())) if deadline is not None else base_timeout
                 try:
                     note = (f"\n\nYOUR PREVIOUS ANSWER WAS REJECTED BY THE DETERMINISTIC CHECKER. Fix ALL of these:\n"
                             f"{feedback}") if feedback else ""
@@ -1566,10 +1592,11 @@ def main() -> None:
                         prompt + note, model, api_key, system_msg,
                         base_url=base_url, timeout=req_timeout,
                     )
+                    consecutive_net_errors = 0
                     clean, report = verify_card(raw_card, facts, meta["qualified_name"], meta["file_path"],
                                                 args.max_anchor_lines_per_step)
                     if args.judge_model:
-                        judge_timeout = min(300.0, max(20.0, deadline - time.time())) if deadline is not None else 300.0
+                        judge_timeout = min(base_timeout, max(20.0, deadline - time.time())) if deadline is not None else base_timeout
                         judge = ask_judge(
                             meta, facts, clean, args.judge_model, api_key,
                             base_url=base_url, timeout=judge_timeout,
@@ -1601,6 +1628,15 @@ def main() -> None:
                 except (urllib.error.URLError, TimeoutError) as exc:
                     last_err = f"network error: {exc}"
                     permanent_failure = False
+                    consecutive_net_errors += 1
+                    print(f"    attempt {attempt} timed out/network error ({consecutive_net_errors}): {exc}")
+                    if args.stall_cmd and consecutive_net_errors >= max(1, args.stall_threshold):
+                        print(f"    [watchdog] {consecutive_net_errors} consecutive timeouts — running: {args.stall_cmd}")
+                        try:
+                            subprocess.run(args.stall_cmd, shell=True, check=False, timeout=120)
+                        except Exception as wexc:
+                            print(f"    [watchdog] stall command failed: {wexc}")
+                        consecutive_net_errors = 0
                     time.sleep(2.0)
                 except (ValueError, KeyError, IndexError, TypeError, json.JSONDecodeError) as exc:
                     feedback = f"- your output was not valid JSON for the schema ({exc})"

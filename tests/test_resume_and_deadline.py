@@ -20,7 +20,6 @@ from unittest import mock
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-INV = ROOT / "Inventories"
 sys.path.insert(0, str(ROOT))
 import stage2_verified_profiler as s2  # noqa: E402
 
@@ -29,27 +28,83 @@ REAL_SLEEP = time.sleep
 
 
 # ---------------------------------------------------------------------------
-# Helpers
+# Helpers (self-contained SQLite fixtures — no external Inventories/ required)
 # ---------------------------------------------------------------------------
 
-def sha(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
-@pytest.fixture(scope="session", autouse=True)
-def inventories_untouched():
-    """The real Inventories/ must be byte-identical before and after the whole suite."""
-    before = {p.name: sha(p) for p in INV.glob("*.sqlite")}
-    yield
-    after = {p.name: sha(p) for p in INV.glob("*.sqlite")}
-    assert before == after, "Tests modified the real Inventories/ files!"
+def _make_db(path: Path, total: int, profiled: int, prefix: str = "pkg/") -> Path:
+    conn = sqlite3.connect(path)
+    conn.execute(
+        """
+        CREATE TABLE components (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            id TEXT NOT NULL UNIQUE,
+            name TEXT NOT NULL,
+            qualified_name TEXT NOT NULL,
+            scope TEXT,
+            parent_id TEXT,
+            parent_link TEXT,
+            type TEXT NOT NULL,
+            language TEXT NOT NULL,
+            file_path TEXT NOT NULL,
+            start_line INTEGER NOT NULL,
+            end_line INTEGER NOT NULL,
+            start_byte INTEGER NOT NULL,
+            end_byte INTEGER NOT NULL,
+            sha256 TEXT NOT NULL,
+            tainted INTEGER NOT NULL,
+            raw_code TEXT
+        );
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE component_profiles (
+            component_id TEXT PRIMARY KEY,
+            sha256 TEXT NOT NULL,
+            file_path TEXT NOT NULL,
+            qualified_name TEXT NOT NULL,
+            what_it_is TEXT NOT NULL,
+            system_role TEXT NOT NULL,
+            inputs_json TEXT NOT NULL,
+            outputs_json TEXT NOT NULL,
+            behavior_steps_json TEXT NOT NULL,
+            static_calls_json TEXT NOT NULL,
+            side_effects TEXT NOT NULL,
+            provider TEXT NOT NULL,
+            model TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            verifier_version TEXT,
+            verification_json TEXT,
+            local_effects_json TEXT,
+            transitive_effects_json TEXT
+        );
+        """
+    )
+    for i in range(total):
+        cid = f"comp_{i:04d}"
+        fp = f"{prefix}mod_{i // 10}.py"
+        qn = f"fn_{i}"
+        sha_val = f"sha_{i:04d}"
+        conn.execute(
+            "INSERT INTO components (id, name, qualified_name, type, language, file_path, "
+            "start_line, end_line, start_byte, end_byte, sha256, tainted, raw_code) "
+            "VALUES (?, ?, ?, 'function_definition', 'python', ?, 1, 2, 0, 20, ?, 0, ?)",
+            (cid, qn, qn, fp, sha_val, f"def {qn}():\n    return {i}\n"),
+        )
+        if i < profiled:
+            conn.execute(
+                "INSERT INTO component_profiles VALUES (?, ?, ?, ?, 'fn', 'role', '[]', '[]', '[]', '[]', "
+                "'pure', 'ollama', ?, 1700000000, ?, '{}', '[]', NULL)",
+                (cid, sha_val, fp, qn, MODEL, s2.VERIFIER_VERSION),
+            )
+    conn.commit()
+    conn.close()
+    return path
 
 
 @pytest.fixture
 def lifehd(tmp_path):
-    dst = tmp_path / "LifeHD.sqlite"
-    shutil.copy2(INV / "LifeHD.sqlite", dst)
-    return dst
+    return _make_db(tmp_path / "LifeHD.sqlite", total=165, profiled=142, prefix="lifehd/")
 
 
 def connect(path):
@@ -157,12 +212,17 @@ def test_failure_skip_rules(lifehd):
 
 
 def test_path_prefix_and_limit_still_work(tmp_path):
-    db = tmp_path / "rats.sqlite"
-    shutil.copy2(INV / "rats.sqlite", db)
+    db = _make_db(tmp_path / "rats.sqlite", total=50, profiled=10, prefix="rats/")
     conn = connect(db)
+    conn.execute(
+        "INSERT INTO components (id, name, qualified_name, type, language, file_path, "
+        "start_line, end_line, start_byte, end_byte, sha256, tainted, raw_code) "
+        "VALUES ('other_1', 'other', 'other', 'function_definition', 'python', 'other/x.py', 1, 2, 0, 10, 's1', 0, 'def other(): pass')"
+    )
+    conn.commit()
     s2.init_profile_tables(conn)
     rows = s2.load_pending(conn, Args(path_prefix="rats/"), active_model=MODEL)
-    assert len(rows) == 2532 - 335
+    assert len(rows) == 40
     assert all(r["file_path"].startswith("rats/") for r in rows)
     assert len(s2.load_pending(conn, Args(path_prefix="rats/", limit=7), active_model=MODEL)) == 7
     conn.close()
@@ -313,12 +373,8 @@ def test_cell1_picks_most_progressed_db(tmp_path):
     (inp / "old_version").mkdir(parents=True)
     (inp / "uploaded").mkdir(parents=True)
     save.mkdir()
-    # Older copy with fewer profiles, newer copy = the real one (167 profiles).
-    old = inp / "old_version" / "pyhdc.sqlite"
-    shutil.copy2(INV / "pyhdc.sqlite", old)
-    c = sqlite3.connect(old); c.execute("DELETE FROM component_profiles WHERE rowid % 2 = 0"); c.commit(); c.close()
-    shutil.copy2(INV / "pyhdc.sqlite", inp / "uploaded" / "pyhdc.sqlite")
-    # A stale copy already in the working dir must be overwritten too.
+    old = _make_db(inp / "old_version" / "pyhdc.sqlite", total=192, profiled=80, prefix="pyhdc/")
+    _make_db(inp / "uploaded" / "pyhdc.sqlite", total=192, profiled=167, prefix="pyhdc/")
     shutil.copy2(old, save / "pyhdc.sqlite")
 
     src = (_strip_shell(CODE_CELLS[0])
@@ -334,10 +390,8 @@ def test_cell1_picks_most_progressed_db(tmp_path):
 
 
 def test_cell4_skips_done_repos_and_launches_unfinished(tmp_path):
-    shutil.copy2(INV / "pyhdc.sqlite", tmp_path / "pyhdc.sqlite")      # 87% -> skip
-    shutil.copy2(INV / "LifeHD.sqlite", tmp_path / "LifeHD.sqlite")
-    c = sqlite3.connect(tmp_path / "LifeHD.sqlite")                       # drop to ~30% -> run
-    c.execute("DELETE FROM component_profiles WHERE rowid > 50"); c.commit(); c.close()
+    _make_db(tmp_path / "pyhdc.sqlite", total=192, profiled=167, prefix="pyhdc/")      # 87% -> skip
+    _make_db(tmp_path / "LifeHD.sqlite", total=165, profiled=50, prefix="lifehd/")    # 30% -> run
 
     launched = []
     class FakeProc:
@@ -431,5 +485,65 @@ def test_stage3_embed_migrates_broken_integer_pk_and_embeds_text_ids(lifehd, tmp
          contextlib.redirect_stdout(io.StringIO()):
         s3.main()
     assert map_html.is_file() and map_html.stat().st_size > 1000
+
+
+# ---------------------------------------------------------------------------
+# 7. Watchdog (--stall-cmd) & checker false-rejection fixes
+# ---------------------------------------------------------------------------
+
+def test_stall_cmd_fires_after_consecutive_timeouts(lifehd):
+    calls = {"n": 0}
+    def flaky(*_a, **_k):
+        calls["n"] += 1
+        if calls["n"] <= 2:
+            raise TimeoutError("timed out")
+        return {}
+    ran_cmds = []
+    with mocked_pipeline(llm=flaky), \
+         mock.patch.object(s2.subprocess, "run", side_effect=lambda cmd, **kw: ran_cmds.append(cmd)):
+        out = run_main(lifehd, "--limit", "1", "--request-timeout", "150",
+                       "--stall-threshold", "2", "--stall-cmd", "restart-gpu-1")
+    assert ran_cmds == ["restart-gpu-1"]
+    assert "[watchdog] 2 consecutive timeouts" in out
+    assert counts(lifehd)[0] == 143
+
+
+def test_verify_card_disjoint_repeats_and_off_by_one_snap():
+    base_facts = {
+        "start_line": 10, "end_line": 25,
+        "anchors": {11: ["branch"], 12: ["return"], 18: ["branch"], 19: ["return"], 20: ["return"]},
+        "params": ["x"], "returns_value": True, "is_generator": False,
+        "effects": [], "effect_categories": [],
+        "code_words": {"x", "value"},
+        "parse_error_regions": [],
+    }
+    card = {
+        "what_it_is": "Helper function that checks x.",
+        "system_role": "Validates x before processing.",
+        "inputs": [{"name": "x", "description": "Input value to check."}],
+        "outputs": ["Returns the validated result."],
+        "behavior_steps": [
+            {"step": "Return early when x fails validation.", "start_line": 11, "end_line": 12},
+            # Same text on disjoint lines, and ends at 19 (1 line short of anchor L20 -> snaps to 20).
+            {"step": "Return early when x fails validation.", "start_line": 18, "end_line": 19},
+        ],
+        "side_effects": "pure",
+    }
+    clean, _ = s2.verify_card(card, base_facts, "check_x", "mod.py", max_anchor_lines_per_step=12)
+    assert clean["behavior_steps"][1]["end_line"] == 20
+
+    # Overlapping duplicate text is still rejected.
+    overlap = {**card, "behavior_steps": [
+        {"step": "Return early when x fails validation.", "start_line": 11, "end_line": 18},
+        {"step": "Return early when x fails validation.", "start_line": 18, "end_line": 20},
+    ]}
+    with pytest.raises(s2.CardRejected, match="overlapping lines"):
+        s2.verify_card(overlap, base_facts, "check_x", "mod.py", max_anchor_lines_per_step=12)
+
+    # A 3-line missing gap is NOT silently snapped — still rejected.
+    big_gap_facts = {**base_facts, "anchors": {**base_facts["anchors"], 23: ["branch"]}}
+    with pytest.raises(s2.CardRejected, match="L23"):
+        s2.verify_card(card, big_gap_facts, "check_x", "mod.py", max_anchor_lines_per_step=12)
+
 
 
